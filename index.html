@@ -47,7 +47,14 @@
         <div class="edit-grid">
           <label>Unique ID<input id="selectedId" readonly></label>
           <label>Sequence<input id="selectedSequence" type="number" min="1" placeholder="From Excel"></label>
-          <label>Status<select id="selectedStatus"><option>Planned</option><option>Released</option><option>In Progress</option><option>Installed</option><option>Blocked</option></select></label>
+          <label>Status<select id="selectedStatus">
+            <option>Planned</option>
+            <option>Released</option>
+            <option>In Progress</option>
+            <option>Manufactured</option>
+            <option>Installed</option>
+            <option>Blocked</option>
+          </select></label>
           <button id="applyButton" class="button" disabled>Save to Trimble</button>
         </div>
       </section>
