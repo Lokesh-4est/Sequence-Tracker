@@ -1,6 +1,13 @@
 (() => {
-  const statuses = ["Planned", "Released", "In Progress", "Installed", "Blocked"];
-  const colors = { Planned:{color:"#64748b",opacity:85}, Released:{color:"#2563eb",opacity:100}, "In Progress":{color:"#f59e0b",opacity:100}, Installed:{color:"#16a34a",opacity:100}, Blocked:{color:"#dc2626",opacity:100} };
+  const colors = {
+    Planned:{color:"#64748b",opacity:85},
+    Released:{color:"#2563eb",opacity:100},
+    "In Progress":{color:"#f59e0b",opacity:100},
+    Manufactured:{color:"#7c3aed",opacity:100},
+    Installed:{color:"#16a34a",opacity:100},
+    Blocked:{color:"#dc2626",opacity:100}
+  };
+  const statuses = Object.keys(colors);
   const psetConfig = { libraryName:"4EST Sequence Tracker", definitionName:"Assembly Sequence" };
   const nonGeometryClasses = new Set(["IFCELEMENTASSEMBLY","IFCPROJECT","IFCSITE","IFCBUILDING","IFCBUILDINGSTOREY","IFCSPACE","IFCSYSTEM","IFCZONE","IFCGROUP"]);
   const state = { assemblies: [], workspace: null, project: null, accessToken: "", storage: null, storagePromise: null, selectedId: "", allObjectIds: [], renderableObjectIds: [], dirtyIds:new Set(), pendingWriteIds:new Set(), saveInFlight:false };
@@ -162,9 +169,10 @@
     const enumValues=schemaProps[keys.status]?.enum;
     if(schemaProps[keys.status]?.type!=="string"||!Array.isArray(enumValues))throw new Error("Property Set field \"Installation Status\" must be a Dropdown.");
     const statusValues=Object.fromEntries(statuses.map(status=>[status,enumValues.find(value=>header(value)===header(status))]));
-    const missingStatuses=statuses.filter(status=>statusValues[status]===undefined);
+    // Projects with the original five choices can still load and save those statuses.
+    const missingStatuses=statuses.filter(status=>status!=="Manufactured"&&statusValues[status]===undefined);
     if(missingStatuses.length)throw new Error(`Installation Status dropdown is missing: ${missingStatuses.join(", ")}.`);
-    return {...services,libraryId:library.id,definitionId:definition.id,keys,statusValues};
+    return {...services,libraryId:library.id,definitionId:definition.id,keys,statusValues,schemaVersion:definition.schema?.v??definition.schemaV};
   }
   async function discoverStorage() {
     const services=await resolveServiceUrls();const projectId=state.project?.id;
@@ -183,7 +191,7 @@
   }
   const entityGuidFromLink = link => {const match=norm(link).match(/(?:^|[:/])entity:([^/]+)$/i);return match?safeDecode(match[1]):"";};
   const displayTimestamp = value => norm(value).replace("T"," ").replace(/\.\d+Z$/,"Z").slice(0,19);
-  const statusFromStored = value => statuses.find(status=>header(state.storage?.statusValues?.[status])===header(value))||"";
+  const statusFromStored = value => statuses.find(status=>state.storage.statusValues[status]!==undefined&&header(state.storage.statusValues[status])===header(value))||"";
   async function loadSavedSchedule({announce=true}={}) {
     if(!state.storage||!state.accessToken)return {loaded:0,snapshots:new Map(),instances:new Map()};
     const s=state.storage;const path=`libs/${encodeURIComponent(s.libraryId)}/defs/${encodeURIComponent(s.definitionId)}/psets?top=500`;
@@ -196,7 +204,7 @@
       if(link)psetInstancesOf(row)[link]=instanceState;
       row.psetLink ||= link;row.psetVersion ??= instance.v;row.psetSchemaVersion ??= instance.schemaV;
       const sequence=Number(props[s.keys.sequence]);const status=statusFromStored(props[s.keys.status]);
-      const snapshot={sequence:Number.isInteger(sequence)&&sequence>0?sequence:"",status:status||row.status,link,modifiedAt:norm(instance.modifiedAt)};
+      const snapshot={sequence:Number.isInteger(sequence)&&sequence>0?sequence:"",status,link,modifiedAt:norm(instance.modifiedAt)};
       if(link)instanceSnapshots.set(link,snapshot);
       const key=norm(row.uniqueId).toLowerCase();const collected=rowInstances.get(key)||{row,items:[]};collected.items.push(snapshot);rowInstances.set(key,collected);
     }
@@ -332,16 +340,16 @@
     if(!objectGuids.length)throw new Error(`${row.uniqueId}: no IFC external IDs were resolved from the loaded model.`);
     if(!Number.isInteger(sequence)||sequence<1)throw new Error(`${row.uniqueId}: Sequence Number must be a whole number of 1 or greater.`);
     if(!statuses.includes(row.status))throw new Error(`${row.uniqueId}: Installation Status is invalid.`);
+    if(s.statusValues[row.status]===undefined)throw new Error(`Add "${row.status}" to the Installation Status dropdown in Trimble, publish the library and reopen the tracker.`);
     const props={[s.keys.uniqueId]:row.uniqueId,[s.keys.sequence]:sequence,[s.keys.status]:s.statusValues[row.status]};
     if(s.keys.assemblyPosition&&row.assemblyMark)props[s.keys.assemblyPosition]=row.assemblyMark;
     const existing=psetInstancesOf(row);
     return objectGuids.map(objectGuid=>{
       const link=`frn:entity:${objectGuid}`;const saved=existing[link];
       const item={link,libId:s.libraryId,defId:s.definitionId,v:Number.isInteger(saved?.v)?saved.v:-1,props};
-      // A definition's resource revision (`v`) is not its schema version (`schemaV`).
-      // Let Trimble choose the current schema for a new PSet; preserve the
-      // server-returned schema version only when updating an existing PSet.
-      if(Number.isInteger(saved?.schemaV))item.schemaV=saved.schemaV;
+      // Older schemas may predate Manufactured. Never use the definition revision as schemaV.
+      const schemaV=row.status==="Manufactured"?s.schemaVersion:saved?.schemaV;
+      if(Number.isInteger(schemaV))item.schemaV=schemaV;
       return {row,link,expected:{sequence,status:row.status},item};
     });
   }
