@@ -29,7 +29,10 @@
   const sequenceOf = row => row.pendingSequence ?? row.sequence ?? "";
   const sort = () => state.assemblies.sort((a,b) => (Number(sequenceOf(a))||Infinity)-(Number(sequenceOf(b))||Infinity) || a.uniqueId.localeCompare(b.uniqueId,undefined,{numeric:true}));
 
+  // A failed refresh can leave the previous table on screen. Never serve that table to the bridge.
+  let bridgeTable = null;
   function clearTransientData() {
+    bridgeTable = null;
     state.assemblies.length = 0;
     state.allObjectIds.length = 0;
     state.renderableObjectIds.length = 0;
@@ -45,6 +48,7 @@
   }
 
   function clearProjectData() {
+    bridgeTable = null;
     state.assemblies.length = 0;
     state.allObjectIds.length = 0;
     state.renderableObjectIds.length = 0;
@@ -200,8 +204,11 @@
   const statusFromStored = value => statuses.find(status=>state.storage.statusValues[status]!==undefined&&header(state.storage.statusValues[status])===header(value))||"";
   async function loadSavedSchedule({announce=true}={}) {
     if(!state.storage||!state.accessToken)return {loaded:0,snapshots:new Map(),instances:new Map()};
+    const table = bridgeTable;
+    if (table) table.savedScheduleLoaded = false;
     const s=state.storage;const path=`libs/${encodeURIComponent(s.libraryId)}/defs/${encodeURIComponent(s.definitionId)}/psets?top=500`;
     const instances=await listAll(s.psetApi,path);
+    if (s !== state.storage || table !== bridgeTable) throw new Error("The tracker changed while loading the schedule.");
     const byUnique=new Map(state.assemblies.map(row=>[norm(row.uniqueId).toLowerCase(),row]));
     const byGuid=new Map(),ambiguousGuids=new Set();
     const snapshots=new Map(),instanceSnapshots=new Map(),rowInstances=new Map();
@@ -253,6 +260,7 @@
       }
     }
     sort();render();
+    if (table) table.savedScheduleLoaded = true;
     if(announce)setStatus(`Loaded ${rowInstances.size} saved schedule rows from Trimble`,`${psetConfig.libraryName} / ${psetConfig.definitionName}`);
     return {loaded:rowInstances.size,snapshots,instances:instanceSnapshots,ambiguousGuids};
   }
@@ -319,13 +327,17 @@
   }
   async function refresh() {
     if (!state.workspace?.viewer) return setStatus("Standalone mode — import an Excel schedule to begin.");
+    const project = state.project;
+    bridgeTable = null;
     els.refresh.disabled = true; setStatus("Reading assemblies from Trimble Connect…");
     try {
       const models = await state.workspace.viewer.getModels(); const names = new Map((models||[]).map(m=>[m.id||m.modelId,m.name||m.fileName||"Model"]));
       const found=new Map(); state.allObjectIds=[];state.renderableObjectIds=[];
       await collectAssemblies(await state.workspace.viewer.getObjects().catch(()=>[]),names,found);
       if (!found.size) await collectAssemblies(await state.workspace.viewer.getObjects({selected:true}).catch(()=>[]),names,found);
+      if (state.project !== project) return;
       if (!found.size) { setStatus("No assemblies found", "Full-model refresh completed, but no objects exposed both Unique ID and an assembly mark/type."); return; }
+      bridgeTable = {project, savedScheduleLoaded:false};
       state.assemblies=[...found.values()]; sort(); render();const externalIdCount=state.assemblies.reduce((count,row)=>count+objectGuidsOf(row).length,0);setStatus(`Loaded ${state.assemblies.length} assemblies`, `Full-model refresh completed · ${externalIdCount} IFC object IDs resolved. Import Excel to fill the Seq column and update status.`);
       if(state.storage&&state.accessToken)await loadSavedSchedule().catch(error=>setStatus("Assemblies loaded, but saved schedule could not be read",error.message||String(error)));
     } catch (error) { setStatus("Could not read model assemblies", error.message || String(error)); } finally { els.refresh.disabled=false; }
@@ -504,9 +516,14 @@
     setStatus(`Staged ${changes.size} matching schedule rows`,`${unmatched} unmatched IDs. ${empty} rows had no changes. Blank sequences keep saved numbers. Review the table, then click Import to Trimble.`);
   } catch(error){setStatus("Excel import failed",error.message||String(error));} finally {els.import.value=""} }
   function download(rows,name){if(window.XLSX){const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.json_to_sheet(rows),"Assemblies");XLSX.writeFile(book,name);return;}const csv=[Object.keys(rows[0]||{}).join(","),...rows.map(r=>Object.values(r).map(v=>`"${String(v).replace(/"/g,'""')}"`).join(","))].join("\n");const link=document.createElement("a");link.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));link.download=name;link.click();}
-  function exportExcel(){download(state.assemblies.map(row=>({"Unique ID":row.uniqueId,"Assembly Position":row.assemblyMark,"Sequence Number":sequenceOf(row),"Installation Status":row.status,"Model Name":row.modelName,"Updated At":row.updatedAt})),"assembly-sequence-tracker.xlsx");}
+  const exportRow = row => ({
+    "Unique ID": row.uniqueId, "Assembly Position": row.assemblyMark,
+    "Sequence Number": sequenceOf(row), "Installation Status": row.status,
+    "Model Name": row.modelName, "Updated At": row.updatedAt
+  });
+  function exportExcel(){download(state.assemblies.map(exportRow),"assembly-sequence-tracker.xlsx");}
   function template(){download([{"Unique ID":"Example-UID-001","Sequence Number":1,"Installation Status":"Planned"}],"assembly-sequence-template.xlsx");}
-  const selectedForSequence=mode=>state.assemblies.filter(row=>{const sequence=Number(sequenceOf(row));return sequence>0&&(mode==="exact"?sequence===Number(els.sequenceFilter.value):sequence<=Number(els.sequenceFilter.value));});
+  const selectedForSequence=(mode,number)=>state.assemblies.filter(row=>{const sequence=Number(sequenceOf(row));return sequence>0&&(mode==="exact"?sequence===number:sequence<=number);});
   const targetsForRows=rows=>{const groupsByModel=new Map();rows.forEach(row=>{if(!groupsByModel.has(row.modelId))groupsByModel.set(row.modelId,new Set());row.runtimeIds.forEach(id=>groupsByModel.get(row.modelId).add(id));});return [...groupsByModel].map(([modelId,ids])=>({modelId,objectRuntimeIds:[...ids],recursive:true})).filter(target=>target.objectRuntimeIds.length);};
   async function objectPropertiesForIds(modelId,ids){
     const viewer=state.workspace?.viewer;if(!viewer)return [];
@@ -531,26 +548,33 @@
   }
   async function allGeometryTargets(){
     if(state.renderableObjectIds.length)return state.renderableObjectIds;
+    const table = bridgeTable;
     const targets=[];
     for(const group of state.allObjectIds){
       const geometryIds=geometryIdsFromProperties(await objectPropertiesForIds(group.modelId,group.objectRuntimeIds));
       if(geometryIds.length)targets.push({modelId:group.modelId,objectRuntimeIds:geometryIds,recursive:false});
     }
-    state.renderableObjectIds=targets;
+    if (table === bridgeTable) state.renderableObjectIds=targets;
     return targets;
   }
   async function isolateTargets(targets){
     const viewer=state.workspace?.viewer;if(!viewer)return targets;
+    // A project change or refresh invalidates runtime IDs, even between awaited viewer calls.
+    const table = bridgeTable;
     const visibleTargets=await geometryTargetsForAssemblies(targets);
+    if (table !== bridgeTable) return;
     if(!visibleTargets.length)throw new Error("The matching assemblies do not expose geometric child objects.");
     const allGeometry=await allGeometryTargets();
+    if (table !== bridgeTable) return;
     const visibleByModel=new Map(visibleTargets.map(target=>[target.modelId,new Set(target.objectRuntimeIds)]));
     await viewer.setObjectState(undefined,{visible:"reset"});
     for(const group of allGeometry){
+      if (table !== bridgeTable) return;
       const visibleIds=visibleByModel.get(group.modelId)||new Set();
       const hiddenIds=group.objectRuntimeIds.filter(id=>!visibleIds.has(id));
       if(hiddenIds.length)await viewer.setObjectState({modelObjectIds:[{modelId:group.modelId,objectRuntimeIds:hiddenIds,recursive:false}]},{visible:false});
     }
+    if (table !== bridgeTable) return;
     await viewer.setObjectState({modelObjectIds:visibleTargets},{visible:true});
     const hiddenGroups=await viewer.getObjects(undefined,{visible:false});
     const hiddenByModel=new Map((hiddenGroups||[]).map(group=>[group.modelId,new Set(flattenRuntimeIds(group.objects||[]))]));
@@ -561,25 +585,181 @@
   async function setAllVisibility(visible){if(!state.workspace?.viewer)return false;await state.workspace.viewer.setObjectState(undefined,{visible:visible?"reset":false});return true;}
   function setSequenceMode(mode){els.exact.classList.toggle("active",mode==="exact");els.upto.classList.toggle("active",mode==="upTo");}
   async function show(mode){
+    const table = bridgeTable;
     const number=Number(els.sequenceFilter.value);if(!Number.isFinite(number)||number<1)return setStatus("Enter a sequence number first");
-    setSequenceMode(mode);const rows=selectedForSequence(mode),targets=targetsForRows(rows);
+    setSequenceMode(mode);const rows=selectedForSequence(mode,number),targets=targetsForRows(rows);
     if(!state.workspace?.viewer)return setStatus(`Found ${rows.length} assemblies`,"Viewer visibility is available only inside Trimble Connect.");
     try{
       let viewerObjectCount=0;
       let cameraWarning="";
       if(targets.length){
-        const isolated=await isolateTargets(targets);viewerObjectCount=isolated.visibleCount;
+        const isolated=await isolateTargets(targets);
+        if (!isolated || table !== bridgeTable) return;
+        viewerObjectCount=isolated.visibleCount;
         try{await state.workspace.viewer.setCamera({modelObjectIds:isolated.visibleTargets},{animationTime:300});}catch(error){cameraWarning=` · Camera fit failed: ${error.message||String(error)}`;}
       }else await setAllVisibility(false);
+      if (table !== bridgeTable) return;
       const filterMessage=mode==="exact"?`Sequence ${number} only`:`Sequences up to ${number}`;
       setStatus(`Showing ${rows.length} assemblies`,`${filterMessage} · ${viewerObjectCount} verified visible objects${cameraWarning}`);
-    }catch(error){await setAllVisibility(true).catch(()=>{});setStatus(`Found ${rows.length} assemblies`,`Viewer isolation failed; full-model visibility was restored. ${error.message||String(error)}`);}
+      return {sequence:number, assemblyCount:rows.length, visibleObjectCount:viewerObjectCount, cameraFitted:!cameraWarning};
+    }catch(error){
+      if (table !== bridgeTable) return;
+      const restored = await setAllVisibility(true).catch(()=>false);
+      if (table === bridgeTable) setStatus(`Found ${rows.length} assemblies`,
+        `Viewer isolation failed; ${restored ? "full-model visibility was restored" : "check model visibility"}. ${error.message||String(error)}`);
+    }
   }
-  async function showAll(){setSequenceMode("upTo");if(!state.workspace?.viewer)return;try{await setAllVisibility(true);setStatus("Showing all assemblies","Sequence filter cleared.");}catch(error){setStatus("Could not restore viewer visibility",error.message||String(error));}}
+  async function showAll(){
+    setSequenceMode("upTo");
+    if(!state.workspace?.viewer)return;
+    try{
+      await setAllVisibility(true);
+      setStatus("Showing all assemblies","Sequence filter cleared.");
+      return {assemblyCount:state.assemblies.length};
+    }catch(error){setStatus("Could not restore viewer visibility",error.message||String(error));}
+  }
   let sequenceInputTimer;
   function sequenceInputChanged(){clearTimeout(sequenceInputTimer);const number=Number(els.sequenceFilter.value);sequenceInputTimer=setTimeout(()=>number>=1?show("upTo"):showAll(),180);}
   function showFromButton(mode){clearTimeout(sequenceInputTimer);show(mode);}
-  async function color(){try{for(const status of statuses){const targets=targetsForRows(state.assemblies.filter(row=>row.status===status));if(targets.length)await state.workspace?.viewer?.setObjectState({modelObjectIds:targets},{...colors[status],visible:true});}setStatus("Applied status colours","All loaded assemblies are visible and coloured by status.");}catch(error){setStatus("Could not apply status colours",error.message||String(error));}}
+  async function color(){
+    const table = bridgeTable;
+    try{
+      let statusGroups = 0;
+      for(const status of statuses){
+        const targets=targetsForRows(state.assemblies.filter(row=>row.status===status));
+        if(targets.length){
+          await state.workspace?.viewer?.setObjectState({modelObjectIds:targets},{...colors[status],visible:true});
+          if (table !== bridgeTable) return;
+          statusGroups++;
+        }
+      }
+      setStatus("Applied status colours","All loaded assemblies are visible and coloured by status.");
+      return {statusGroups};
+    }catch(error){setStatus("Could not apply status colours",error.message||String(error));}
+  }
+  // Only the direct Connect parent gets a reply, on its one-use port. No schedule
+  // data is sent to extension.broadcast or posted back on the public window.
+  const bridgeType = "4est-sequence-tracker";
+  const connectOrigin = "https://web.connect.trimble.com";
+  const viewerActions = ["showExact", "showUpTo", "showAll", "colorByStatus"];
+  const bridgeActions = ["ping", "getSummary", "getAssemblies", "getAssemblyStatus", "exportSchedule", ...viewerActions];
+  let viewerBusy = false;
+
+  class BridgeError extends Error {
+    constructor(code, message) { super(message); this.code = code; }
+  }
+  function publicAssembly(row) {
+    // Select fields explicitly. Keep model internals, service responses and credentials private.
+    return {
+      uniqueId: row.uniqueId, assemblyMark: row.assemblyMark, modelName: row.modelName,
+      sequence: sequenceOf(row) || null, status: row.status, updatedAt: row.updatedAt,
+      staged: state.dirtyIds.has(row.uniqueId)
+    };
+  }
+  async function runViewerAction(action, args) {
+    if (viewerBusy) throw new BridgeError("BUSY", "Another viewer command is running.");
+    viewerBusy = true;
+    try {
+      if (action === "colorByStatus") return await color();
+      if (action === "showAll") {
+        clearTimeout(sequenceInputTimer);
+        els.sequenceFilter.value = "";
+        return await showAll();
+      }
+      const number = args.sequence;
+      if (!Number.isSafeInteger(number) || number < 1) {
+        throw new BridgeError("INVALID_SEQUENCE", "Supply a positive integer sequence.");
+      }
+      const mode = action === "showExact" ? "exact" : "upTo";
+      if (!targetsForRows(selectedForSequence(mode, number)).length) {
+        throw new BridgeError("NO_MATCH", "No loaded assemblies match. Visibility was left unchanged.");
+      }
+      clearTimeout(sequenceInputTimer);
+      els.sequenceFilter.value = String(number);
+      return await show(mode);
+    } finally {
+      viewerBusy = false;
+    }
+  }
+  async function bridgeCommand({action, projectId, args = {}}) {
+    if (!bridgeActions.includes(action)) throw new BridgeError("UNKNOWN_ACTION", "Unsupported tracker action.");
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+      throw new BridgeError("INVALID_ARGS", "Expected an argument object.");
+    }
+    const table = bridgeTable;
+    const connected = !!(state.workspace?.viewer && state.project?.id);
+    if (connected && projectId !== state.project.id) {
+      throw new BridgeError("PROJECT_MISMATCH", "The tracker and viewer are in different projects.");
+    }
+    const ready = !!(connected && table && table.project === state.project &&
+      !els.refresh.disabled && !state.saveInFlight && !state.storagePromise);
+    const savedScheduleLoaded = !!table?.savedScheduleLoaded;
+    if (action === "ping") return {version:1, connected, ready, savedScheduleLoaded, actions:bridgeActions};
+    if (!ready) throw new BridgeError("NOT_READY", "Wait for the tracker to finish loading assemblies or refresh it.");
+
+    const rows = state.assemblies;
+    if (action === "getSummary") {
+      const byStatus = Object.fromEntries(statuses.map(status => [status, 0]));
+      let sequencedCount = 0, stagedCount = 0;
+      for (const row of rows) {
+        byStatus[row.status]++;
+        if (sequenceOf(row)) sequencedCount++;
+        if (state.dirtyIds.has(row.uniqueId)) stagedCount++;
+      }
+      return {assemblyCount:rows.length, sequencedCount, stagedCount, byStatus, savedScheduleLoaded};
+    }
+    if (action === "getAssemblyStatus") {
+      if (typeof args.uniqueId !== "string" || !args.uniqueId.trim()) {
+        throw new BridgeError("INVALID_ID", "Supply a nonempty uniqueId.");
+      }
+      const key = args.uniqueId.trim().toLowerCase();
+      const row = rows.find(item => item.uniqueId.toLowerCase() === key);
+      if (!row) throw new BridgeError("NOT_FOUND", "No loaded assembly has this Unique ID.");
+      return {...publicAssembly(row), savedScheduleLoaded};
+    }
+    if (action === "getAssemblies") {
+      const {offset = 0, limit = 100} = args;
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+        throw new BridgeError("INVALID_PAGE", "Use a nonnegative integer offset and a limit from 1 to 500.");
+      }
+      const page = rows.slice(offset, offset + limit).map(publicAssembly);
+      const nextOffset = offset + page.length < rows.length ? offset + page.length : null;
+      return {assemblyCount:rows.length, offset, nextOffset, savedScheduleLoaded, rows:page};
+    }
+    if (action === "exportSchedule") {
+      const stagedCount = rows.filter(row => state.dirtyIds.has(row.uniqueId)).length;
+      return {rows:rows.map(exportRow), stagedCount, savedScheduleLoaded};
+    }
+    const result = await runViewerAction(action, args);
+    if (table !== bridgeTable) throw new BridgeError("STALE_VIEW", "The tracker changed during the command.");
+    if (!result) throw new BridgeError("VIEWER_FAILED", "The viewer operation failed. Check the tracker for details.");
+    return result;
+  }
+
+  async function onBridgeMessage(event) {
+    if (window.parent === window || event.source !== window.parent || event.origin !== connectOrigin) return;
+    const request = event.data;
+    if (request?.type !== bridgeType || event.ports?.length !== 1) return;
+    const [port] = event.ports;
+    const {requestId} = request;
+    if (typeof requestId !== "string" || !/^[a-zA-Z0-9_.:-]{1,100}$/.test(requestId)) {
+      port.close();
+      return;
+    }
+    const reply = {type:bridgeType, requestId};
+    try {
+      const result = await bridgeCommand(request);
+      port.postMessage({...reply, success:true, result});
+    } catch (error) {
+      const failure = error instanceof BridgeError
+        ? {code:error.code, message:error.message}
+        : {code:"TRACKER_ERROR", message:"The tracker could not complete the command."};
+      port.postMessage({...reply, success:false, error:failure});
+    } finally {
+      port.close();
+    }
+  }
+
   async function resumeStorageWithToken(value) {
     const token=permissionToken(value);if(!token)return;
     state.accessToken=token;
@@ -606,6 +786,7 @@
   }
   els.selectedSequence.placeholder="Optional";
   els.selectedSequence.title="Leave blank to keep the saved sequence, or leave an unnumbered assembly unassigned.";
+  window.addEventListener("message", onBridgeMessage);
   window.addEventListener("pagehide", clearTransientData);
   window.addEventListener("beforeunload", clearTransientData);
   els.refresh.addEventListener("click",refresh);els.import.addEventListener("change",e=>importExcel(e.target.files[0]));els.importToTrimble.addEventListener("click",saveImportedRows);els.export.addEventListener("click",exportExcel);els.template.addEventListener("click",template);els.apply.addEventListener("click",apply);els.search.addEventListener("input",render);els.sequenceFilter.addEventListener("input",sequenceInputChanged);els.exact.addEventListener("click",()=>showFromButton("exact"));els.upto.addEventListener("click",()=>showFromButton("upTo"));els.color.addEventListener("click",color);setSequenceMode("upTo");connect();
