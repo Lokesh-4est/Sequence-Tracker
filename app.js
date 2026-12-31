@@ -75,7 +75,7 @@
   const assemblyMarkOf = item => valueOf(item,["Assembly/Cast unit Mark","Assembly/Cast Unit Mark","Assembly Position","Assembly Mark","Cast Unit Mark"]);
   const typeOf = item => valueOf(item,["Object Type","Type","Ifc Type","Entity","Category","Tekla Type"]);
   const runtimeIds = item => { const ids=[]; const visit=x=>{if(!x||typeof x!=="object")return; const id=Number(x.runtimeId ?? x.id);if(Number.isFinite(id))ids.push(id);(x.children||[]).forEach(visit)}; visit(item); return [...new Set(ids)]; };
-  const flattenRuntimeIds = objects => (objects || []).flatMap(item => typeof item === "number" ? [item] : Array.isArray(item) ? flattenRuntimeIds(item) : [item?.runtimeId,item?.id,...flattenRuntimeIds(item?.children)].filter(Boolean)).map(Number).filter(Number.isFinite);
+  const flattenRuntimeIds = objects => (objects || []).flatMap(item => typeof item === "number" ? [item] : Array.isArray(item) ? flattenRuntimeIds(item) : [item?.runtimeId,item?.id,...flattenRuntimeIds(item?.children)].filter(id => id != null)).map(Number).filter(Number.isFinite);
   const groups = raw => !Array.isArray(raw) ? [] : raw.some(item => item?.modelId && Array.isArray(item?.objects)) ? raw : [{modelId:"",modelName:"Model",objects:raw}];
 
   function toAssembly(modelId, modelName, item, externalId="") {
@@ -88,8 +88,13 @@
 
   function mergeAssembly(found, row) {
     const key=norm(row.uniqueId).toLowerCase();const existing = found.get(key);
+    // A schedule key may identify objects in several IFCs. Runtime IDs are local to each model.
+    const assembly = existing || row;
+    assembly.idsByModel ??= new Map();
+    if (!assembly.idsByModel.has(row.modelId)) assembly.idsByModel.set(row.modelId, new Set());
+    const ids = assembly.idsByModel.get(row.modelId);
+    for (const id of row.runtimeIds) ids.add(id);
     if (!existing) return found.set(key, row);
-    existing.runtimeIds = [...new Set([...existing.runtimeIds, ...row.runtimeIds])];
     existing.objectGuids = [...new Set([...objectGuidsOf(existing),...objectGuidsOf(row)])];
     existing.objectGuid = existing.objectGuids[0]||"";
     existing.assemblyMark ||= row.assemblyMark;
@@ -253,14 +258,20 @@
       const sequences=new Set(candidates.map(item=>item.sequence));
       const sequence=inheritPrevious&&sequences.size>1?"":(candidates[0]?.sequence??"");
       collected.row.sequence=sequence;
-      snapshots.set(key,{sequence,inheritPrevious,conflictingSequences:sequences.size>1});
+      const revisions = [...active, ...previous].map(item =>
+        [item.link, item.v, item.schemaV, item.modifiedAt, item.status, item.sequence, item.storedKey]
+      ).sort((a,b) => a[0].localeCompare(b[0]));
+      snapshots.set(key,{sequence,inheritPrevious,conflictingSequences:sequences.size>1,revisions});
       if(!state.dirtyIds.has(collected.row.uniqueId)){
         if(latest.status)collected.row.status=latest.status;
         collected.row.updatedAt=displayTimestamp(latest.modifiedAt)||collected.row.updatedAt;
       }
     }
     sort();render();
-    if (table) table.savedScheduleLoaded = true;
+    if (table) {
+      table.savedScheduleLoaded = true;
+      table.lastRead = {snapshots, instances:instanceSnapshots, ambiguousGuids};
+    }
     if(announce)setStatus(`Loaded ${rowInstances.size} saved schedule rows from Trimble`,`${psetConfig.libraryName} / ${psetConfig.definitionName}`);
     return {loaded:rowInstances.size,snapshots,instances:instanceSnapshots,ambiguousGuids};
   }
@@ -326,6 +337,7 @@
     }
   }
   async function refresh() {
+    if (state.saveInFlight) return;
     if (!state.workspace?.viewer) return setStatus("Standalone mode — import an Excel schedule to begin.");
     const project = state.project;
     bridgeTable = null;
@@ -356,8 +368,8 @@
   }
   async function applyStatusColor(row) {
     if (!state.workspace?.viewer) return false;
-    if (!row.runtimeIds.length) throw new Error("This assembly has no viewer object IDs.");
-    const target={modelObjectIds:[{modelId:row.modelId,objectRuntimeIds:row.runtimeIds,recursive:true}]};
+    const target={modelObjectIds:targetsForRows([row])};
+    if (!target.modelObjectIds.length) throw new Error("This assembly has no viewer object IDs.");
     await state.workspace.viewer.setObjectState(target,colors[row.status]||colors.Planned);
     return true;
   }
@@ -370,7 +382,8 @@
     state.selectedId=id; const row=state.assemblies.find(item=>item.uniqueId===id); if(!row)return;
     els.selectedId.value=row.uniqueId;fillEditor(row);els.hint.textContent=`${row.assemblyMark||"Assembly"} — ${row.modelName}`;render();
     if (!state.workspace?.viewer) return;
-    const target=[{modelId:row.modelId,objectRuntimeIds:row.runtimeIds,recursive:true}];
+    const target=targetsForRows([row]);
+    if (!target.length) return setStatus("This assembly has no viewer object IDs.");
     try {
       await state.workspace.viewer.setSelection({modelObjectIds:target},"set");
       await applyStatusColor(row);
@@ -379,6 +392,7 @@
     } catch(error) { setStatus("Assembly selected",`Could not apply its status colour: ${error.message||String(error)}`); }
   }
   async function apply() {
+    if (state.saveInFlight) return;
     const row=state.assemblies.find(item=>item.uniqueId===state.selectedId);if(!row)return;
     const input=els.selectedSequence;
     if(input.validity?.badInput)return setStatus("Invalid sequence","Leave it blank or enter a positive whole number.");
@@ -423,17 +437,35 @@
       return {link,expected:{sequence:sequence??"",status:row.status,key},item};
     });
   }
-  async function saveRowsToTrimble(rows) {
+  async function saveRowsToTrimble(rows, review = null) {
     if(state.saveInFlight)return false;
     const uniqueRows=[...new Map((rows||[]).map(row=>[row.uniqueId,row])).values()];
     if(!uniqueRows.length)return setStatus("Nothing is staged for Trimble");
+    const table = bridgeTable;
+    let submitted = false;
+    function checkReview() {
+      if (review && (table !== bridgeTable || table.project !== state.project ||
+          review.storage !== state.storage || !state.accessToken || !state.workspace)) {
+        throw new BridgeError("CONTEXT_CHANGED", "The project, session or storage changed. Refresh before retrying.");
+      }
+    }
+    if (table) table.review = null;
     state.saveInFlight=true;render();
     try{
-      if(!await ensureAccessToken()){uniqueRows.forEach(row=>state.pendingWriteIds.add(row.uniqueId));return false;}
-      if(!await initializeTrimbleStorage({load:false}))return false;
+      // A bridge request must never queue a write for automatic retry after permission is granted.
+      if (review) checkReview();
+      else {
+        if(!await ensureAccessToken()){uniqueRows.forEach(row=>state.pendingWriteIds.add(row.uniqueId));return false;}
+        if(!await initializeTrimbleStorage({load:false}))return false;
+      }
       uniqueRows.forEach(row=>state.pendingWriteIds.delete(row.uniqueId));
       setStatus(`Saving ${uniqueRows.length} schedule rows to Trimble…`,"The access token remains only in this page's JavaScript memory.");
       const before=await loadSavedSchedule({announce:false});
+      checkReview();
+      if (review && uniqueRows.some(row => state.dirtyIds.has(row.uniqueId) ||
+          review.versions.get(row.uniqueId) !== sourceVersion(row, before))) {
+        throw new BridgeError("STALE_IMPORT", "A reviewed assembly changed. Import again to review the latest values.");
+      }
       const plans=[];const rowPlans=new Map();const validationErrors=[];
       for(const row of uniqueRows){
         try{
@@ -442,10 +474,16 @@
           plans.push(...prepared);
         }catch(error){validationErrors.push(error.message||String(error));}
       }
+      if (review && (validationErrors.length || plans.length !== review.linkCount)) {
+        throw new BridgeError("INVALID_BATCH", "The batch no longer matches its preview. Refresh and import again.");
+      }
       if(!plans.length){setStatus("No rows could be saved",validationErrors[0]||"No valid schedule rows were found.");return false;}
       const returned=[];const serviceErrors=[];
       for(let start=0;start<plans.length;start+=500){
+        checkReview();
+        submitted = true;
         const chunk=plans.slice(start,start+500);const response=await apiRequest(state.storage.psetApi,"psets/changeset",{method:"POST",body:{items:chunk.map(plan=>plan.item)}});
+        checkReview();
         returned.push(...(response?.items||[]));serviceErrors.push(...(response?.errors||[]));
         if(response?.status&&response.status!=="Done"&&response.itemCount===undefined)throw new Error(`Trimble accepted an asynchronous changeset (${response.status}); read-back is required before the result can be confirmed.`);
       }
@@ -454,6 +492,7 @@
       const successfulPlans=plans.filter(plan=>!failedLinks.has(plan.item.link)&&(returnedByLink.has(plan.item.link)||returned.length===0));
       let readBack={instances:new Map()};let readBackError="";
       try{readBack=await loadSavedSchedule({announce:false});}catch(error){readBackError=error.message||String(error);}
+      checkReview();
       const verifiedLinks=new Set(successfulPlans.filter(({link,expected})=>{
         const actual=readBack.instances.get(link);
         return actual?.storedKey===expected.key&&actual.status===expected.status&&
@@ -465,16 +504,34 @@
         row.pendingSequence=undefined;
         const saved=readBack.instances.get(rowPlans.get(row)[0].link);
         row.updatedAt=displayTimestamp(saved.modifiedAt)||row.updatedAt;
-        if(row.uniqueId===state.selectedId)fillEditor(row);
+        if(row.uniqueId===state.selectedId)fillEditor(review ? state.assemblies.find(item=>item.uniqueId===row.uniqueId) : row);
       });
       const remaining=uniqueRows.length-verifiedRows.length;
       const firstServiceError=serviceErrors[0]?.message||serviceErrors[0]?.code||"";
       if(readBackError)setStatus(`Submitted ${successfulPlans.length} IFC object links, but read-back failed`,readBackError);
       else if(remaining)setStatus(`Saved and verified ${verifiedRows.length} of ${uniqueRows.length} schedule rows`,`${remaining} row(s) remain unresolved · ${verifiedLinks.size} of ${plans.length} IFC object links verified. ${validationErrors[0]||firstServiceError||"Trimble read-back did not match every linked object."}`);
       else setStatus(`Saved and verified ${verifiedRows.length} schedule rows in Trimble`,`${verifiedLinks.size} IFC object links · ${psetConfig.libraryName} / ${psetConfig.definitionName}`);
+      if (review) {
+        const verifiedIds = new Set(verifiedRows.map(row => row.uniqueId));
+        return {
+          allVerified: remaining === 0 && !readBackError && !serviceErrors.length,
+          requestedCount: uniqueRows.length, verifiedCount: verifiedRows.length,
+          requestedLinks: plans.length, verifiedLinks: verifiedLinks.size, serviceErrorCount:serviceErrors.length,
+          unverifiedIds: uniqueRows.filter(row => !verifiedIds.has(row.uniqueId)).map(row => row.uniqueId)
+        };
+      }
       return remaining===0&&!readBackError;
-    }catch(error){setStatus("Trimble save failed",error.message||String(error));return false;}
-    finally{state.saveInFlight=false;render();}
+    }catch(error){
+      if (review) {
+        const failure = submitted
+          ? new BridgeError("SAVE_UNCONFIRMED", "Trimble may have accepted some changes. Refresh and verify before retrying.")
+          : error instanceof BridgeError ? error : new BridgeError("PREFLIGHT_FAILED", "Could not verify the latest saved schedule. No changes were submitted.");
+        if (table === bridgeTable) setStatus("Schedule save stopped",failure.message);
+        throw failure;
+      }
+      setStatus("Trimble save failed",error.message||String(error));return false;
+    }
+    finally{if (!review || table === bridgeTable) {state.saveInFlight=false;render();}}
   }
   const saveImportedRows = () => saveRowsToTrimble(state.assemblies.filter(row=>state.dirtyIds.has(row.uniqueId)));
 
@@ -483,10 +540,12 @@
     const [headers, ...lines] = text.split(/\r?\n/).filter(Boolean).map(line => line.split(",").map(cell => cell.trim().replace(/^"|"$/g, "")));
     return headers ? lines.map(cells => Object.fromEntries(headers.map((name, index) => [name, cells[index] || ""]))) : [];
   }
-  async function importExcel(file) { if(!file)return; try {
+  async function importExcel(file) { if(!file || state.saveInFlight)return; try {
     let rows=[];
     if (/\.csv$/i.test(file.name)) rows=parseCsv(await file.text());
     else if (window.XLSX) { const book=XLSX.read(await file.arrayBuffer(),{type:"array"}); rows=XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]],{defval:""}); }
+    if(state.saveInFlight)return;
+    if(bridgeTable)bridgeTable.review=null;
     if(!rows.length)throw new Error("No readable rows. Use .xlsx, .xls, or CSV with Unique ID.");
     const byId=new Map(state.assemblies.map(row=>[norm(row.uniqueId).toLowerCase(),row]));
     const changes=new Map();
@@ -524,7 +583,18 @@
   function exportExcel(){download(state.assemblies.map(exportRow),"assembly-sequence-tracker.xlsx");}
   function template(){download([{"Unique ID":"Example-UID-001","Sequence Number":1,"Installation Status":"Planned"}],"assembly-sequence-template.xlsx");}
   const selectedForSequence=(mode,number)=>state.assemblies.filter(row=>{const sequence=Number(sequenceOf(row));return sequence>0&&(mode==="exact"?sequence===number:sequence<=number);});
-  const targetsForRows=rows=>{const groupsByModel=new Map();rows.forEach(row=>{if(!groupsByModel.has(row.modelId))groupsByModel.set(row.modelId,new Set());row.runtimeIds.forEach(id=>groupsByModel.get(row.modelId).add(id));});return [...groupsByModel].map(([modelId,ids])=>({modelId,objectRuntimeIds:[...ids],recursive:true})).filter(target=>target.objectRuntimeIds.length);};
+  function targetsForRows(rows) {
+    const groups = new Map();
+    for (const row of rows) {
+      for (const [modelId, ids] of row.idsByModel) {
+        if (!ids.size) continue;
+        if (!groups.has(modelId)) groups.set(modelId, new Set());
+        const target = groups.get(modelId);
+        for (const id of ids) target.add(id);
+      }
+    }
+    return [...groups].map(([modelId,ids]) => ({modelId, objectRuntimeIds:[...ids], recursive:true}));
+  }
   async function objectPropertiesForIds(modelId,ids){
     const viewer=state.workspace?.viewer;if(!viewer)return [];
     const properties=[];
@@ -642,12 +712,128 @@
   const bridgeType = "4est-sequence-tracker";
   const connectOrigin = "https://web.connect.trimble.com";
   const viewerActions = ["showExact", "showUpTo", "showAll", "colorByStatus"];
-  const bridgeActions = ["ping", "getSummary", "getAssemblies", "getAssemblyStatus", "exportSchedule", ...viewerActions];
+  const bridgeActions = ["ping", "getSummary", "getAssemblies", "getAssemblyStatus", "exportSchedule", "importSchedule", "saveSchedule", ...viewerActions];
   let viewerBusy = false;
 
   class BridgeError extends Error {
     constructor(code, message) { super(message); this.code = code; }
   }
+
+  function sourceVersion(row, source) {
+    const revisions = source.snapshots.get(norm(row.uniqueId).toLowerCase())?.revisions || [];
+    return JSON.stringify([objectGuidsOf(row), revisions]);
+  }
+
+  function importRows(args) {
+    const supplied = ["rows","csv","file"].filter(name => args[name] !== undefined);
+    if (supplied.length !== 1) throw new BridgeError("INVALID_SOURCE", "Provide exactly one of rows, csv or file.");
+    if (supplied[0] === "rows") return args.rows;
+    if (!window.XLSX) throw new BridgeError("PARSER_MISSING", "Reload the tracker to load its spreadsheet reader.");
+    const isCsv = supplied[0] === "csv";
+    const data = isCsv ? args.csv : args.file?.base64;
+    if (typeof data !== "string" || !data.trim() || (!isCsv &&
+        (typeof args.file?.name !== "string" || !/\.(xlsx?|csv)$/i.test(args.file.name) ||
+         data.length % 4 !== 0 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(data)))) {
+      throw new BridgeError("INVALID_FILE", "Supply CSV text or a base64-encoded .xlsx, .xls or .csv file.");
+    }
+    try {
+      const excel = window.XLSX;
+      const book = excel.read(data, {type:isCsv ? "string" : "base64", raw:true, sheets:0});
+      const first = book.Sheets[book.SheetNames[0]];
+      const grid = excel.utils.sheet_to_json(first, {header:1, defval:"", blankrows:false, raw:true});
+      const columns = (grid.shift() || []).map(header);
+      const used = columns.filter(Boolean);
+      if (new Set(used).size !== used.length) throw new BridgeError("INVALID_FILE", "The first sheet has duplicate column names.");
+      return grid.map(values => Object.fromEntries(columns.map((name,i) => [name, values[i] ?? ""])));
+    } catch (error) {
+      if (error instanceof BridgeError) throw error;
+      throw new BridgeError("INVALID_FILE", "Cannot read the first worksheet. Check the file and column headers.");
+    }
+  }
+
+  // Keep bridge previews separate from manual drafts and the pending-permission save queue.
+  function previewImport(args, table) {
+    table.review = null;
+    const input = importRows(args);
+    if (!Array.isArray(input) || !input.length) throw new BridgeError("EMPTY_IMPORT", "No schedule rows were supplied.");
+    const byId = new Map(state.assemblies.map(row => [row.uniqueId.toLowerCase(),row]));
+    const seen = new Set(), versions = new Map(), proposed = [], changes = [];
+    let linkCount = 0, newLinkCount = 0, unchangedCount = 0, blankCount = 0;
+    for (const [index,inputRow] of input.entries()) {
+      const invalid = message => { throw new BridgeError("INVALID_ROW", `Data row ${index+1}: ${message}`); };
+      if (!inputRow || typeof inputRow !== "object" || Array.isArray(inputRow)) invalid("Expected a schedule row.");
+      const fields = {};
+      for (const [key, value] of Object.entries(inputRow)) {
+        const name = header(key);
+        const field = ["uniqueid","udauid"].includes(name) ? "id" :
+          ["sequencenumber","sequence","seq","seqno","proposedsequencenumber"].includes(name) ? "sequence" :
+          ["installationstatus","status"].includes(name) ? "status" : "";
+        if (!field) continue;
+        if (Object.hasOwn(fields,field)) invalid("Duplicate " + field + " column.");
+        if (value != null && !["number","string"].includes(typeof value)) invalid("Unexpected " + field + " value.");
+        fields[field] = norm(value);
+      }
+      if (!fields.id || !("status" in fields || "sequence" in fields)) invalid("Provide Unique ID and a sequence or status column.");
+      const key = fields.id.toLowerCase();
+      if (seen.has(key)) invalid("Duplicate Unique ID " + fields.id);
+      seen.add(key);
+      const row = byId.get(key);
+      if (!row) invalid("Unique ID is not in the loaded model: " + fields.id);
+      if (!fields.sequence && !fields.status) { blankCount++; continue; }
+      if (state.dirtyIds.has(row.uniqueId) || state.pendingWriteIds.has(row.uniqueId)) {
+        invalid("This assembly has a pending manual change. Resolve it in the tracker first.");
+      }
+      if (fields.sequence && !/^\d+$/.test(fields.sequence)) invalid("Sequence must be a positive whole number.");
+      let sequence;
+      try { sequence = optionalSequence(fields.sequence); } catch { invalid("Sequence must be a positive whole number."); }
+      const status = fields.status ? statuses.find(s => s.toLowerCase() === fields.status.toLowerCase()) : row.status;
+      if (!status) invalid("Unknown Installation Status.");
+      const candidate = {...row, pendingSequence:sequence, status};
+      const source = table.lastRead;
+      let plans;
+      try { plans = preparePSetChanges(candidate,source); }
+      catch (error) { invalid(error.message); }
+      if (plans.some(plan=>source.instances.has(plan.link) && !Number.isInteger(source.instances.get(plan.link).v))) {
+        invalid("The stored row is missing its Trimble version. Refresh the tracker.");
+      }
+      if (!fields.status && plans.some(({link}) => {
+        const saved = source.instances.get(link);
+        return saved && saved.status !== status;
+      })) invalid("Linked objects have different statuses. Specify Installation Status explicitly.");
+      if (plans.every(({link,expected}) => {
+        const saved = source.instances.get(link);
+        return saved?.storedKey === key && saved.sequence === expected.sequence && saved.status === status;
+      })) { unchangedCount++; continue; }
+      proposed.push(candidate);
+      versions.set(row.uniqueId,sourceVersion(row,source));
+      linkCount += plans.length;
+      const newLinks = plans.filter(({link}) => !source.instances.has(link)).length;
+      newLinkCount += newLinks;
+      changes.push({
+        uniqueId:row.uniqueId, linkCount:plans.length, newLinks,
+        before:{sequence:row.sequence || null, status:row.status},
+        after:{sequence:sequenceOf(candidate) || null, status}
+      });
+    }
+    const importId = proposed.length ? crypto.randomUUID() : null;
+    if (importId) table.review = {importId, storage:state.storage, versions, proposed, linkCount};
+    setStatus(`Bridge preview · ${proposed.length} changes`, "No changes have been saved. Review the preview in Codex.");
+    return {importId, projectId:state.project.id, receivedCount:input.length, stagedCount:proposed.length,
+      linkCount, newLinkCount, blankCount, unchangedCount, changes};
+  }
+
+  async function saveImport(args, table) {
+    const review = table.review;
+    if (!review || args.importId !== review.importId) {
+      throw new BridgeError("STALE_IMPORT", "Import the schedule and use its current preview ID.");
+    }
+    if (args.confirm !== true || Object.keys(args).some(k => !["confirm","importId"].includes(k))) {
+      throw new BridgeError("REVIEW_REQUIRED", "Save only the reviewed importId with confirm set to true.");
+    }
+    table.review = null; // One use, including when a response is lost.
+    return saveRowsToTrimble(review.proposed,review);
+  }
+
   function publicAssembly(row) {
     // Select fields explicitly. Keep model internals, service responses and credentials private.
     return {
@@ -694,8 +880,14 @@
     const ready = !!(connected && table && table.project === state.project &&
       !els.refresh.disabled && !state.saveInFlight && !state.storagePromise);
     const savedScheduleLoaded = !!table?.savedScheduleLoaded;
-    if (action === "ping") return {version:1, connected, ready, savedScheduleLoaded, actions:bridgeActions};
+    if (action === "ping") return {version:2, connected, ready, savedScheduleLoaded, actions:bridgeActions};
     if (!ready) throw new BridgeError("NOT_READY", "Wait for the tracker to finish loading assemblies or refresh it.");
+    if (action === "importSchedule" || action === "saveSchedule") {
+      if (!savedScheduleLoaded || !table.lastRead || !state.storage || !state.accessToken) {
+        throw new BridgeError("STORAGE_NOT_READY", "Load the current saved schedule in the tracker before importing or saving.");
+      }
+      return action === "importSchedule" ? previewImport(args,table) : saveImport(args,table);
+    }
 
     const rows = state.assemblies;
     if (action === "getSummary") {
