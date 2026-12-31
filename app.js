@@ -19,7 +19,15 @@
   const header = value => norm(value).toLowerCase().replace(/[^a-z0-9]/g, "");
   const escapeHtml = value => norm(value).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
   const setStatus = (message, detail) => { els.status.textContent = message; if (detail) els.diagnostics.textContent = detail; };
-  const sort = () => state.assemblies.sort((a,b) => (Number(a.sequence)||Infinity)-(Number(b.sequence)||Infinity) || a.uniqueId.localeCompare(b.uniqueId,undefined,{numeric:true}));
+  // A blank input means "keep the saved sequence", never zero or a request to clear it.
+  function optionalSequence(value) {
+    if(!norm(value))return undefined;
+    const number=Number(value);
+    if(!Number.isSafeInteger(number)||number<1)throw new Error("Leave Sequence Number blank or enter a whole number of 1 or greater.");
+    return number;
+  }
+  const sequenceOf = row => row.pendingSequence ?? row.sequence ?? "";
+  const sort = () => state.assemblies.sort((a,b) => (Number(sequenceOf(a))||Infinity)-(Number(sequenceOf(b))||Infinity) || a.uniqueId.localeCompare(b.uniqueId,undefined,{numeric:true}));
 
   function clearTransientData() {
     state.assemblies.length = 0;
@@ -60,11 +68,6 @@
   const uniqueIdOf = item => valueOf(item,["Unique ID","UniqueID","UniqueId","UDA_UID","UDA UID","Assembly Unique ID","Assembly UDA_UID"]);
   const objectGuidOf = item => norm(item?.globalId ?? item?.globalID ?? item?.guid ?? item?.ifcGuid) || valueOf(item,["GlobalId","Global ID","IFC GlobalId","IFC GUID","GUID"]);
   const objectGuidsOf = row => [...new Set([...(Array.isArray(row?.objectGuids)?row.objectGuids:[]),row?.objectGuid].map(norm).filter(Boolean))];
-  const psetInstancesOf = row => {
-    if(!row.psetInstances||typeof row.psetInstances!=="object")row.psetInstances={};
-    if(row.psetLink&&!row.psetInstances[row.psetLink])row.psetInstances[row.psetLink]={v:row.psetVersion,schemaV:row.psetSchemaVersion};
-    return row.psetInstances;
-  };
   const assemblyMarkOf = item => valueOf(item,["Assembly/Cast unit Mark","Assembly/Cast Unit Mark","Assembly Position","Assembly Mark","Cast Unit Mark"]);
   const typeOf = item => valueOf(item,["Object Type","Type","Ifc Type","Entity","Category","Tekla Type"]);
   const runtimeIds = item => { const ids=[]; const visit=x=>{if(!x||typeof x!=="object")return; const id=Number(x.runtimeId ?? x.id);if(Number.isFinite(id))ids.push(id);(x.children||[]).forEach(visit)}; visit(item); return [...new Set(ids)]; };
@@ -76,7 +79,7 @@
     if (!uniqueId || (!mark && !/assembly|cast.?unit/i.test(type))) return null;
     const existing = state.assemblies.find(row => norm(row.uniqueId).toLowerCase() === norm(uniqueId).toLowerCase());
     const objectGuids=objectGuid?[objectGuid]:[];
-    return { modelId, modelName, uniqueId, objectGuid:objectGuids[0]||"", objectGuids, assemblyMark: mark || existing?.assemblyMark || "", runtimeIds:runtimeIds(item), sequence:existing?.sequence || "", status:existing?.status || "Planned", updatedAt:existing?.updatedAt || stamp(), psetInstances:{...(existing?.psetInstances||{})}, psetLink:existing?.psetLink||"", psetVersion:existing?.psetVersion, psetSchemaVersion:existing?.psetSchemaVersion };
+    return { modelId, modelName, uniqueId, objectGuid:objectGuids[0]||"", objectGuids, assemblyMark: mark || existing?.assemblyMark || "", runtimeIds:runtimeIds(item), sequence:existing?.sequence || "", pendingSequence:existing?.pendingSequence, status:existing?.status || "Planned", updatedAt:existing?.updatedAt || stamp() };
   }
 
   function mergeAssembly(found, row) {
@@ -85,7 +88,6 @@
     existing.runtimeIds = [...new Set([...existing.runtimeIds, ...row.runtimeIds])];
     existing.objectGuids = [...new Set([...objectGuidsOf(existing),...objectGuidsOf(row)])];
     existing.objectGuid = existing.objectGuids[0]||"";
-    existing.psetInstances = {...psetInstancesOf(row),...psetInstancesOf(existing)};
     existing.assemblyMark ||= row.assemblyMark;
   }
 
@@ -161,18 +163,22 @@
       status:findPropertyKey(definition,["Installation Status","Status"]),
       assemblyPosition:findPropertyKey(definition,["Assembly Position","Assembly Mark"])
     };
-    const missing=Object.entries(keys).filter(([name,key])=>name!=="assemblyPosition"&&!key).map(([name])=>name);
+    const missing=["uniqueId","status"].filter(name=>!keys[name]);
     if(missing.length)throw new Error(`The "${psetConfig.definitionName}" definition is missing required fields: ${missing.join(", ")}.`);
     const schemaProps=definition.schema?.props||{};
     if(schemaProps[keys.uniqueId]?.type!=="string")throw new Error("Property Set field \"Unique ID\" must be Text.");
-    if(!["integer","number"].includes(schemaProps[keys.sequence]?.type))throw new Error("Property Set field \"Sequence Number\" must be a whole Number.");
+    if(keys.sequence&&!["integer","number"].includes(schemaProps[keys.sequence]?.type))throw new Error("Property Set field \"Sequence Number\" must be a whole Number.");
+    const sequenceField=schemaProps[keys.sequence];
+    const sequenceRequired=sequenceField?.required===true||
+      (Array.isArray(definition.schema?.required)&&definition.schema.required.includes(keys.sequence));
     const enumValues=schemaProps[keys.status]?.enum;
     if(schemaProps[keys.status]?.type!=="string"||!Array.isArray(enumValues))throw new Error("Property Set field \"Installation Status\" must be a Dropdown.");
     const statusValues=Object.fromEntries(statuses.map(status=>[status,enumValues.find(value=>header(value)===header(status))]));
     // Projects with the original five choices can still load and save those statuses.
     const missingStatuses=statuses.filter(status=>status!=="Manufactured"&&statusValues[status]===undefined);
     if(missingStatuses.length)throw new Error(`Installation Status dropdown is missing: ${missingStatuses.join(", ")}.`);
-    return {...services,libraryId:library.id,definitionId:definition.id,keys,statusValues,schemaVersion:definition.schema?.v??definition.schemaV};
+    const sequenceDefault=sequenceField?.default!=null;
+    return {...services,libraryId:library.id,definitionId:definition.id,keys,statusValues,sequenceRequired,sequenceDefault,schemaVersion:definition.schema?.v??definition.schemaV};
   }
   async function discoverStorage() {
     const services=await resolveServiceUrls();const projectId=state.project?.id;
@@ -195,32 +201,60 @@
   async function loadSavedSchedule({announce=true}={}) {
     if(!state.storage||!state.accessToken)return {loaded:0,snapshots:new Map(),instances:new Map()};
     const s=state.storage;const path=`libs/${encodeURIComponent(s.libraryId)}/defs/${encodeURIComponent(s.definitionId)}/psets?top=500`;
-    const instances=await listAll(s.psetApi,path);const byGuid=new Map();const byUnique=new Map(state.assemblies.map(row=>[norm(row.uniqueId).toLowerCase(),row]));const snapshots=new Map();const instanceSnapshots=new Map();const rowInstances=new Map();
-    state.assemblies.forEach(row=>objectGuidsOf(row).forEach(guid=>byGuid.set(guid,row)));
+    const instances=await listAll(s.psetApi,path);
+    const byUnique=new Map(state.assemblies.map(row=>[norm(row.uniqueId).toLowerCase(),row]));
+    const byGuid=new Map(),ambiguousGuids=new Set();
+    const snapshots=new Map(),instanceSnapshots=new Map(),rowInstances=new Map();
+    state.assemblies.forEach(row=>objectGuidsOf(row).forEach(guid=>{
+      if(byGuid.has(guid)&&byGuid.get(guid)!==row)ambiguousGuids.add(guid);
+      byGuid.set(guid,row);
+    }));
     for(const instance of instances){
-      const props=instance?.props||{};const storedUnique=norm(props[s.keys.uniqueId]);const row=byGuid.get(entityGuidFromLink(instance.link))||byUnique.get(storedUnique.toLowerCase());
-      if(!row)continue;
-      const link=norm(instance.link);const instanceState={v:instance.v,schemaV:instance.schemaV,modifiedAt:instance.modifiedAt};
-      if(link)psetInstancesOf(row)[link]=instanceState;
-      row.psetLink ||= link;row.psetVersion ??= instance.v;row.psetSchemaVersion ??= instance.schemaV;
-      const sequence=Number(props[s.keys.sequence]);const status=statusFromStored(props[s.keys.status]);
-      const snapshot={sequence:Number.isInteger(sequence)&&sequence>0?sequence:"",status,link,modifiedAt:norm(instance.modifiedAt)};
+      if(instance.deleted)continue;
+      const props=instance.props||{};
+      const storedKey=norm(props[s.keys.uniqueId]).toLowerCase();
+      const current=byGuid.get(entityGuidFromLink(instance.link));
+      // An IFC revision may replace a GUID. Only the same Unique ID can inherit its data.
+      const row=storedKey?byUnique.get(storedKey):current;
+      if(!row&&!current)continue;
+      const link=norm(instance.link);
+      const sequence=s.keys.sequence?Number(props[s.keys.sequence]):NaN;
+      const status=statusFromStored(props[s.keys.status]);
+      const snapshot={sequence:Number.isSafeInteger(sequence)&&sequence>0?sequence:"",status,storedKey,link,modifiedAt:norm(instance.modifiedAt),props,v:instance.v,schemaV:instance.schemaV};
       if(link)instanceSnapshots.set(link,snapshot);
-      const key=norm(row.uniqueId).toLowerCase();const collected=rowInstances.get(key)||{row,items:[]};collected.items.push(snapshot);rowInstances.set(key,collected);
+      if(!row)continue;
+      const key=norm(row.uniqueId).toLowerCase();
+      const collected=rowInstances.get(key)||{row,active:[],previous:[]};
+      (current===row?collected.active:collected.previous).push(snapshot);
+      rowInstances.set(key,collected);
     }
+    const modified=item=>Date.parse(item.modifiedAt)||0;
+    const newestFirst=(a,b)=>modified(b)-modified(a);
     for(const [key,collected] of rowInstances){
-      const ordered=[...collected.items].sort((a,b)=>a.modifiedAt.localeCompare(b.modifiedAt));const latest=ordered[ordered.length-1];
-      const consistent=ordered.every(item=>Number(item.sequence)===Number(latest.sequence)&&item.status===latest.status);
-      snapshots.set(key,{sequence:latest.sequence,status:latest.status,linkCount:ordered.length,consistent});
+      const {active,previous}=collected;
+      active.sort(newestFirst);
+      previous.sort(newestFirst);
+      const latest=active.find(item=>item.status)||previous.find(item=>item.status)||active[0]||previous[0];
+      // A revision can have new GUIDs or empty property sets. Use only the latest
+      // numbered revision as fallback, never a superseded number from an older upload.
+      const currentNumbers=active.filter(item=>item.sequence!=="");
+      const priorNumber=previous.find(item=>item.sequence!=="");
+      const inheritPrevious=!currentNumbers.length&&!!priorNumber;
+      const candidates=inheritPrevious
+        ?previous.filter(item=>item.sequence!==""&&modified(item)===modified(priorNumber))
+        :currentNumbers;
+      const sequences=new Set(candidates.map(item=>item.sequence));
+      const sequence=inheritPrevious&&sequences.size>1?"":(candidates[0]?.sequence??"");
+      collected.row.sequence=sequence;
+      snapshots.set(key,{sequence,inheritPrevious,conflictingSequences:sequences.size>1});
       if(!state.dirtyIds.has(collected.row.uniqueId)){
-        collected.row.sequence=latest.sequence;
         if(latest.status)collected.row.status=latest.status;
         collected.row.updatedAt=displayTimestamp(latest.modifiedAt)||collected.row.updatedAt;
       }
     }
     sort();render();
     if(announce)setStatus(`Loaded ${rowInstances.size} saved schedule rows from Trimble`,`${psetConfig.libraryName} / ${psetConfig.definitionName}`);
-    return {loaded:rowInstances.size,snapshots,instances:instanceSnapshots};
+    return {loaded:rowInstances.size,snapshots,instances:instanceSnapshots,ambiguousGuids};
   }
   async function initializeTrimbleStorage({load=true}={}) {
     if(!state.accessToken||!state.project)return false;
@@ -299,10 +333,11 @@
 
   function render() {
     const query=header(els.search.value); const visible=state.assemblies.filter(row=>!query || header(row.uniqueId).includes(query)||header(row.assemblyMark).includes(query));
-    els.total.textContent=state.assemblies.length; els.sequenced.textContent=state.assemblies.filter(r=>Number(r.sequence)>0).length; els.progress.textContent=state.assemblies.filter(r=>r.status==="In Progress").length; els.installed.textContent=state.assemblies.filter(r=>r.status==="Installed").length;
-    els.rows.innerHTML=visible.length ? visible.map(row=>`<tr data-id="${escapeHtml(row.uniqueId)}" class="${row.uniqueId===state.selectedId?"selected":""}"><td>${escapeHtml(row.sequence)}</td><td>${escapeHtml(row.uniqueId)}</td><td>${escapeHtml(row.assemblyMark)}</td><td><span class="status ${header(row.status).replace("inprogress","in-progress")}">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.modelName)}</td><td>${escapeHtml(row.updatedAt)}</td></tr>`).join("") : `<tr><td colspan="6" class="empty">No assemblies loaded. Refresh the viewer, then import an Excel schedule.</td></tr>`;
+    els.total.textContent=state.assemblies.length; els.sequenced.textContent=state.assemblies.filter(r=>Number(sequenceOf(r))>0).length; els.progress.textContent=state.assemblies.filter(r=>r.status==="In Progress").length; els.installed.textContent=state.assemblies.filter(r=>r.status==="Installed").length;
+    els.rows.innerHTML=visible.length ? visible.map(row=>`<tr data-id="${escapeHtml(row.uniqueId)}" class="${row.uniqueId===state.selectedId?"selected":""}"><td>${escapeHtml(sequenceOf(row))}</td><td>${escapeHtml(row.uniqueId)}</td><td>${escapeHtml(row.assemblyMark)}</td><td><span class="status ${header(row.status).replace("inprogress","in-progress")}">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.modelName)}</td><td>${escapeHtml(row.updatedAt)}</td></tr>`).join("") : `<tr><td colspan="6" class="empty">No assemblies loaded. Refresh the viewer, then import an Excel schedule.</td></tr>`;
     els.rows.querySelectorAll("tr[data-id]").forEach(row=>row.addEventListener("click",()=>select(row.dataset.id)));
     const dirtyCount=state.dirtyIds.size;
+    els.import.disabled=state.saveInFlight;
     els.importToTrimble.disabled=!dirtyCount||state.saveInFlight;
     els.importToTrimble.textContent=dirtyCount?`Import to Trimble (${dirtyCount})`:"Import to Trimble";
     els.apply.disabled=!state.selectedId||state.saveInFlight;
@@ -314,9 +349,14 @@
     await state.workspace.viewer.setObjectState(target,colors[row.status]||colors.Planned);
     return true;
   }
+  function fillEditor(row) {
+    els.selectedSequence.value=sequenceOf(row);
+    els.selectedSequence.defaultValue=els.selectedSequence.value;
+    els.selectedStatus.value=row.status;
+  }
   async function select(id) {
     state.selectedId=id; const row=state.assemblies.find(item=>item.uniqueId===id); if(!row)return;
-    els.selectedId.value=row.uniqueId;els.selectedSequence.value=row.sequence;els.selectedStatus.value=row.status;els.hint.textContent=`${row.assemblyMark||"Assembly"} — ${row.modelName}`;render();
+    els.selectedId.value=row.uniqueId;fillEditor(row);els.hint.textContent=`${row.assemblyMark||"Assembly"} — ${row.modelName}`;render();
     if (!state.workspace?.viewer) return;
     const target=[{modelId:row.modelId,objectRuntimeIds:row.runtimeIds,recursive:true}];
     try {
@@ -328,41 +368,68 @@
   }
   async function apply() {
     const row=state.assemblies.find(item=>item.uniqueId===state.selectedId);if(!row)return;
-    const sequence=Number(els.selectedSequence.value);
-    if(!Number.isInteger(sequence)||sequence<1)return setStatus("Enter a whole sequence number","Sequence Number must be 1 or greater before saving to Trimble.");
-    row.sequence=sequence;row.status=els.selectedStatus.value;row.updatedAt=stamp();state.dirtyIds.add(row.uniqueId);sort();render();
+    const input=els.selectedSequence;
+    if(input.validity?.badInput)return setStatus("Invalid sequence","Leave it blank or enter a positive whole number.");
+    try{
+      const sequence=optionalSequence(input.value);
+      if(sequence===undefined||input.value!==input.defaultValue)row.pendingSequence=sequence;
+    }catch(error){return setStatus("Invalid sequence",error.message);}
+    row.status=els.selectedStatus.value;row.updatedAt=stamp();state.dirtyIds.add(row.uniqueId);sort();render();
     try{await applyStatusColor(row);}catch(error){setStatus("Schedule value staged",`Viewer colour failed, but Trimble save will still be attempted: ${error.message||String(error)}`);}
     await saveRowsToTrimble([row]);
   }
 
-  function preparePSetChanges(row) {
-    const s=state.storage;const sequence=Number(row.sequence);const objectGuids=objectGuidsOf(row);
+  function preparePSetChanges(row,before) {
+    const s=state.storage;const objectGuids=objectGuidsOf(row);
+    const key=norm(row.uniqueId).toLowerCase();
+    const prior=before.snapshots.get(key);
+    const requested=optionalSequence(row.pendingSequence);
     if(!objectGuids.length)throw new Error(`${row.uniqueId}: no IFC external IDs were resolved from the loaded model.`);
-    if(!Number.isInteger(sequence)||sequence<1)throw new Error(`${row.uniqueId}: Sequence Number must be a whole number of 1 or greater.`);
+    if(requested!==undefined&&!s.keys.sequence)throw new Error("The Trimble definition does not have a Sequence Number field.");
     if(!statuses.includes(row.status))throw new Error(`${row.uniqueId}: Installation Status is invalid.`);
     if(s.statusValues[row.status]===undefined)throw new Error(`Add "${row.status}" to the Installation Status dropdown in Trimble, publish the library and reopen the tracker.`);
-    const props={[s.keys.uniqueId]:row.uniqueId,[s.keys.sequence]:sequence,[s.keys.status]:s.statusValues[row.status]};
-    if(s.keys.assemblyPosition&&row.assemblyMark)props[s.keys.assemblyPosition]=row.assemblyMark;
-    const existing=psetInstancesOf(row);
     return objectGuids.map(objectGuid=>{
-      const link=`frn:entity:${objectGuid}`;const saved=existing[link];
+      if(before.ambiguousGuids.has(objectGuid))throw new Error(`${row.uniqueId}: more than one Unique ID uses this IFC object. Check the export before syncing.`);
+      const link=`frn:entity:${objectGuid}`;const saved=before.instances.get(link);
+      if(saved?.storedKey&&saved.storedKey!==key)throw new Error(`${row.uniqueId}: this IFC object is already linked to a different Unique ID. Review the model before syncing.`);
+      // Existing objects keep their own values. A replacement can inherit by UID.
+      const inherit=!saved||prior?.inheritPrevious;
+      if(inherit&&requested===undefined&&prior?.conflictingSequences)throw new Error(`${row.uniqueId}: conflicting saved sequences. Review the sequence before linking a new IFC object.`);
+      const props={...saved?.props,[s.keys.uniqueId]:row.uniqueId,[s.keys.status]:s.statusValues[row.status]};
+      const storedSequence=optionalSequence(props[s.keys.sequence]);
+      const sequence=requested??storedSequence??(inherit?optionalSequence(prior?.sequence):undefined);
+      if(sequence!==undefined)props[s.keys.sequence]=sequence;
+      else if(s.keys.sequence){
+        if(s.sequenceRequired||s.sequenceDefault)throw new Error(`${row.uniqueId}: Trimble requires or defaults Sequence Number. Make it optional without a default in the published Property Set to save an unnumbered status.`);
+        delete props[s.keys.sequence];
+      }
+      if(s.keys.assemblyPosition&&row.assemblyMark&&!props[s.keys.assemblyPosition])props[s.keys.assemblyPosition]=row.assemblyMark;
       const item={link,libId:s.libraryId,defId:s.definitionId,v:Number.isInteger(saved?.v)?saved.v:-1,props};
       // Older schemas may predate Manufactured. Never use the definition revision as schemaV.
       const schemaV=row.status==="Manufactured"?s.schemaVersion:saved?.schemaV;
       if(Number.isInteger(schemaV))item.schemaV=schemaV;
-      return {row,link,expected:{sequence,status:row.status},item};
+      return {link,expected:{sequence:sequence??"",status:row.status,key},item};
     });
   }
   async function saveRowsToTrimble(rows) {
     if(state.saveInFlight)return false;
     const uniqueRows=[...new Map((rows||[]).map(row=>[row.uniqueId,row])).values()];
     if(!uniqueRows.length)return setStatus("Nothing is staged for Trimble");
+    state.saveInFlight=true;render();
     try{
       if(!await ensureAccessToken()){uniqueRows.forEach(row=>state.pendingWriteIds.add(row.uniqueId));return false;}
-      if(!await initializeTrimbleStorage({load:true}))return false;
-      uniqueRows.forEach(row=>state.pendingWriteIds.delete(row.uniqueId));state.saveInFlight=true;render();setStatus(`Saving ${uniqueRows.length} schedule rows to Trimble…`,"The access token remains only in this page's JavaScript memory.");
+      if(!await initializeTrimbleStorage({load:false}))return false;
+      uniqueRows.forEach(row=>state.pendingWriteIds.delete(row.uniqueId));
+      setStatus(`Saving ${uniqueRows.length} schedule rows to Trimble…`,"The access token remains only in this page's JavaScript memory.");
+      const before=await loadSavedSchedule({announce:false});
       const plans=[];const rowPlans=new Map();const validationErrors=[];
-      uniqueRows.forEach(row=>{try{const prepared=preparePSetChanges(row);rowPlans.set(norm(row.uniqueId).toLowerCase(),prepared);plans.push(...prepared);}catch(error){validationErrors.push(error.message||String(error));}});
+      for(const row of uniqueRows){
+        try{
+          const prepared=preparePSetChanges(row,before);
+          rowPlans.set(row,prepared);
+          plans.push(...prepared);
+        }catch(error){validationErrors.push(error.message||String(error));}
+      }
       if(!plans.length){setStatus("No rows could be saved",validationErrors[0]||"No valid schedule rows were found.");return false;}
       const returned=[];const serviceErrors=[];
       for(let start=0;start<plans.length;start+=500){
@@ -373,14 +440,21 @@
       const failedLinks=new Set(serviceErrors.map(error=>error?.item?.link));
       const returnedByLink=new Map(returned.map(item=>[item.link,item]));
       const successfulPlans=plans.filter(plan=>!failedLinks.has(plan.item.link)&&(returnedByLink.has(plan.item.link)||returned.length===0));
-      for(const plan of successfulPlans){
-        const saved=returnedByLink.get(plan.item.link);if(saved){psetInstancesOf(plan.row)[saved.link]={v:saved.v,schemaV:saved.schemaV,modifiedAt:saved.modifiedAt};plan.row.psetLink ||= saved.link;plan.row.psetVersion ??= saved.v;plan.row.psetSchemaVersion ??= saved.schemaV;plan.row.updatedAt=displayTimestamp(saved.modifiedAt)||stamp();}
-      }
-      let readBack={snapshots:new Map(),instances:new Map()};let readBackError="";
+      let readBack={instances:new Map()};let readBackError="";
       try{readBack=await loadSavedSchedule({announce:false});}catch(error){readBackError=error.message||String(error);}
-      const verifiedLinks=new Set(successfulPlans.filter(plan=>{const actual=readBack.instances.get(plan.link);return actual&&Number(actual.sequence)===plan.expected.sequence&&actual.status===plan.expected.status;}).map(plan=>plan.link));
-      const verifiedRows=uniqueRows.filter(row=>{const prepared=rowPlans.get(norm(row.uniqueId).toLowerCase());return prepared?.length&&prepared.every(plan=>verifiedLinks.has(plan.link));});
-      verifiedRows.forEach(row=>state.dirtyIds.delete(row.uniqueId));
+      const verifiedLinks=new Set(successfulPlans.filter(({link,expected})=>{
+        const actual=readBack.instances.get(link);
+        return actual?.storedKey===expected.key&&actual.status===expected.status&&
+          (expected.sequence===""?!norm(actual.props[state.storage.keys.sequence]):actual.sequence===expected.sequence);
+      }).map(plan=>plan.link));
+      const verifiedRows=uniqueRows.filter(row=>rowPlans.get(row)?.every(plan=>verifiedLinks.has(plan.link)));
+      verifiedRows.forEach(row=>{
+        state.dirtyIds.delete(row.uniqueId);
+        row.pendingSequence=undefined;
+        const saved=readBack.instances.get(rowPlans.get(row)[0].link);
+        row.updatedAt=displayTimestamp(saved.modifiedAt)||row.updatedAt;
+        if(row.uniqueId===state.selectedId)fillEditor(row);
+      });
       const remaining=uniqueRows.length-verifiedRows.length;
       const firstServiceError=serviceErrors[0]?.message||serviceErrors[0]?.code||"";
       if(readBackError)setStatus(`Submitted ${successfulPlans.length} IFC object links, but read-back failed`,readBackError);
@@ -402,12 +476,37 @@
     if (/\.csv$/i.test(file.name)) rows=parseCsv(await file.text());
     else if (window.XLSX) { const book=XLSX.read(await file.arrayBuffer(),{type:"array"}); rows=XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]],{defval:""}); }
     if(!rows.length)throw new Error("No readable rows. Use .xlsx, .xls, or CSV with Unique ID.");
-    let matched=0; for(const item of rows){const id=readColumn(item,["Unique ID","UniqueID","Unique Id","UDA_UID"]);const row=state.assemblies.find(value=>norm(value.uniqueId).toLowerCase()===norm(id).toLowerCase());if(!row)continue;row.sequence=Number(readColumn(item,["Sequence Number","Sequence","Seq","Seq No","Proposed Sequence Number"]))||"";const status=readColumn(item,["Installation Status","Status"]);const normalizedStatus=statuses.find(value=>header(value)===header(status));row.status=normalizedStatus||row.status;row.updatedAt=stamp();state.dirtyIds.add(row.uniqueId);matched++;}sort();render();setStatus(`Staged ${matched} matching schedule rows`,`${rows.length-matched} Excel rows did not match a loaded assembly Unique ID. Review the table, then click Import to Trimble.`);
+    const byId=new Map(state.assemblies.map(row=>[norm(row.uniqueId).toLowerCase(),row]));
+    const changes=new Map();
+    let unmatched=0,empty=0;
+    for(const item of rows){
+      const id=readColumn(item,["Unique ID","UniqueID","Unique Id","UDA_UID"]);
+      const row=byId.get(id.toLowerCase());
+      if(!row){unmatched++;continue;}
+      let sequence;
+      try{sequence=optionalSequence(readColumn(item,["Sequence Number","Sequence","Seq","Seq No","Proposed Sequence Number"]));}
+      catch(error){throw new Error(`${row.uniqueId}: ${error.message}`);}
+      const status=readColumn(item,["Installation Status","Status"]);
+      const normalizedStatus=statuses.find(value=>header(value)===header(status));
+      if(status&&!normalizedStatus)throw new Error(`${row.uniqueId}: unknown Installation Status. Check the spelling and try again.`);
+      if(sequence===undefined&&!normalizedStatus){empty++;continue;}
+      changes.set(row,{sequence,status:normalizedStatus});
+    }
+    // Stage only after validation. Each new import replaces the prior edits for matching UIDs.
+    for(const [row,change] of changes){
+      row.pendingSequence=change.sequence;
+      row.status=change.status??row.status;
+      row.updatedAt=stamp();
+      state.dirtyIds.add(row.uniqueId);
+      if(row.uniqueId===state.selectedId)fillEditor(row);
+    }
+    sort();render();
+    setStatus(`Staged ${changes.size} matching schedule rows`,`${unmatched} unmatched IDs. ${empty} rows had no changes. Blank sequences keep saved numbers. Review the table, then click Import to Trimble.`);
   } catch(error){setStatus("Excel import failed",error.message||String(error));} finally {els.import.value=""} }
   function download(rows,name){if(window.XLSX){const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.json_to_sheet(rows),"Assemblies");XLSX.writeFile(book,name);return;}const csv=[Object.keys(rows[0]||{}).join(","),...rows.map(r=>Object.values(r).map(v=>`"${String(v).replace(/"/g,'""')}"`).join(","))].join("\n");const link=document.createElement("a");link.href=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));link.download=name;link.click();}
-  function exportExcel(){download(state.assemblies.map(row=>({"Unique ID":row.uniqueId,"Assembly Position":row.assemblyMark,"Sequence Number":row.sequence,"Installation Status":row.status,"Model Name":row.modelName,"Updated At":row.updatedAt})),"assembly-sequence-tracker.xlsx");}
+  function exportExcel(){download(state.assemblies.map(row=>({"Unique ID":row.uniqueId,"Assembly Position":row.assemblyMark,"Sequence Number":sequenceOf(row),"Installation Status":row.status,"Model Name":row.modelName,"Updated At":row.updatedAt})),"assembly-sequence-tracker.xlsx");}
   function template(){download([{"Unique ID":"Example-UID-001","Sequence Number":1,"Installation Status":"Planned"}],"assembly-sequence-template.xlsx");}
-  const selectedForSequence=mode=>state.assemblies.filter(row=>Number(row.sequence)>0&&(mode==="exact"?Number(row.sequence)===Number(els.sequenceFilter.value):Number(row.sequence)<=Number(els.sequenceFilter.value)));
+  const selectedForSequence=mode=>state.assemblies.filter(row=>{const sequence=Number(sequenceOf(row));return sequence>0&&(mode==="exact"?sequence===Number(els.sequenceFilter.value):sequence<=Number(els.sequenceFilter.value));});
   const targetsForRows=rows=>{const groupsByModel=new Map();rows.forEach(row=>{if(!groupsByModel.has(row.modelId))groupsByModel.set(row.modelId,new Set());row.runtimeIds.forEach(id=>groupsByModel.get(row.modelId).add(id));});return [...groupsByModel].map(([modelId,ids])=>({modelId,objectRuntimeIds:[...ids],recursive:true})).filter(target=>target.objectRuntimeIds.length);};
   async function objectPropertiesForIds(modelId,ids){
     const viewer=state.workspace?.viewer;if(!viewer)return [];
@@ -505,6 +604,8 @@
     try{state.workspace=await bridge.connect(window.parent,onWorkspaceEvent,30000);state.project=await state.workspace.project.getProject();setStatus(`Connected to ${state.project?.name||"Trimble Connect"}`);await refresh();await enableTrimbleStorage();}
     catch(error){setStatus("Standalone mode — connection unavailable.",error.message||String(error));}
   }
+  els.selectedSequence.placeholder="Optional";
+  els.selectedSequence.title="Leave blank to keep the saved sequence, or leave an unnumbered assembly unassigned.";
   window.addEventListener("pagehide", clearTransientData);
   window.addEventListener("beforeunload", clearTransientData);
   els.refresh.addEventListener("click",refresh);els.import.addEventListener("change",e=>importExcel(e.target.files[0]));els.importToTrimble.addEventListener("click",saveImportedRows);els.export.addEventListener("click",exportExcel);els.template.addEventListener("click",template);els.apply.addEventListener("click",apply);els.search.addEventListener("input",render);els.sequenceFilter.addEventListener("input",sequenceInputChanged);els.exact.addEventListener("click",()=>showFromButton("exact"));els.upto.addEventListener("click",()=>showFromButton("upTo"));els.color.addEventListener("click",color);setSequenceMode("upTo");connect();
